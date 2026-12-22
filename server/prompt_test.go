@@ -715,10 +715,7 @@ func TestImageTaggedMessagesPreservesOtherSystemImages(t *testing.T) {
 		{Role: "system", Images: []api.ImageData{api.ImageData("system-image")}},
 		{Role: "user", Images: []api.ImageData{api.ImageData("user-image")}},
 	}
-	_, media, err := imageTaggedMessages(&m, messages, 0, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, media := imageTaggedMessages(&m, messages, 0, false)
 	if len(media) != 2 || string(media[0].Data) != "system-image" || string(media[1].Data) != "user-image" {
 		t.Fatalf("media = %+v, want both system and user images", media)
 	}

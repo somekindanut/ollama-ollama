@@ -268,10 +268,6 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	// 	}
 	// }
 
-	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(m.ProjectorPaths) > 0 {
-		return nil, nil, nil, fmt.Errorf("'llama3.2-vision' is no longer compatible with your version of Ollama and has been replaced by a newer version. To re-download, run 'ollama pull llama3.2-vision'")
-	}
-
 	if err := m.CheckCapabilities(caps...); err != nil {
 		return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
 	}
@@ -574,11 +570,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
-	if slices.Contains(m.Config.ModelFamilies, "mllama") && len(req.Images) > 1 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "this model only supports one image while more than one image requested"})
-		return
-	}
-
 	media := make([]llm.MediaData, len(req.Images))
 	for i := range req.Images {
 		media[i] = llm.NewMediaData(i, req.Images[i])
@@ -665,11 +656,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					}
 					return
 				}
-				nativeReq.Messages, media, err = imageTaggedMessages(m, nativeReq.Messages, 0, true)
-				if err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-					return
-				}
+				nativeReq.Messages, media = imageTaggedMessages(m, nativeReq.Messages, 0, true)
 				prompt, err = r.ApplyChatTemplate(c.Request.Context(), nativeReq)
 				if err != nil {
 					var serr api.StatusError

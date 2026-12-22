@@ -22,7 +22,7 @@ func TestCopyProxyRequestHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-End-To-End", "keep-me")
 
 	dst := http.Header{}
-	copyProxyRequestHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)
@@ -49,7 +49,7 @@ func TestCopyProxyResponseHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-Server-Trace", "keep-me")
 
 	dst := http.Header{}
-	copyProxyResponseHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)
@@ -345,7 +345,6 @@ func TestCopyCloudChatResponse(t *testing.T) {
 
 type chunkRecorder struct {
 	header http.Header
-	status int
 	chunks [][]byte
 }
 
@@ -353,9 +352,7 @@ func (r *chunkRecorder) Header() http.Header {
 	return r.header
 }
 
-func (r *chunkRecorder) WriteHeader(statusCode int) {
-	r.status = statusCode
-}
+func (*chunkRecorder) WriteHeader(int) {}
 
 func (r *chunkRecorder) Write(p []byte) (int, error) {
 	cp := append([]byte(nil), p...)
