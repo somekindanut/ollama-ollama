@@ -3042,6 +3042,18 @@ func shouldUseGoTemplate(m *Model) bool {
 	return !m.PreferChatTemplate && envconfig.GoTemplate(true)
 }
 
+func chatError(w gin.ResponseWriter, err error) gin.H {
+	var serr api.StatusError
+	if !errors.As(err, &serr) {
+		return gin.H{"error": err.Error()}
+	}
+	var tooLong llm.PromptTooLongError
+	if formatter, ok := w.(interface{ PromptTooLongMessage(int, int) string }); ok && errors.As(err, &tooLong) {
+		serr.ErrorMessage = formatter.PromptTooLongMessage(tooLong.PromptTokens, tooLong.ContextLength)
+	}
+	return gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+}
+
 func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
@@ -3353,6 +3365,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if w, ok := c.Writer.(interface{ SetThinking(*api.ThinkValue) }); ok {
 		w.SetThinking(req.Think)
 	}
+	if w, ok := c.Writer.(interface{ SetContextLength(int) }); ok {
+		w.SetContextLength(r.ContextLength())
+	}
 
 	if chatModeForModel(m) == chatExecutionModeNative {
 		s.handleNativeChat(c, req, m, r, opts, msgs, checkpointStart, checkpointLoaded)
@@ -3418,6 +3433,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		toolParser = tools.NewParser(m.Template.Template, req.Tools)
 	}
 
+	writer := c.Writer
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
@@ -3540,12 +3556,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- chatError(writer, err)
 		}
 	}()
 
@@ -3604,6 +3615,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		return
 	}
 
+	writer := c.Writer
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
@@ -3638,12 +3650,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- chatError(writer, err)
 		}
 	}()
 
