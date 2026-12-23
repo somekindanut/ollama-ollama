@@ -3,6 +3,8 @@ package mlxthreadtest
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread"
@@ -20,6 +22,9 @@ func (t *Thread) Worker() *mlxthread.Thread { return t.worker }
 
 // Start creates a pinned test worker.
 func Start(name string, init func() error) (*Thread, error) {
+	// macOS loses built Metal kernels when test binaries share a cache, so give
+	// each its own folder.
+	os.Setenv("DIRHELPER_USER_DIR_SUFFIX", "ollama-"+filepath.Base(os.Args[0]))
 	t := &Thread{}
 	thread, err := mlxthread.Start(name, func() error {
 		t.id = currentThreadID()

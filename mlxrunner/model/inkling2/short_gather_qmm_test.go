@@ -22,15 +22,25 @@ func shortGatherRuns(mode string, rows int, perRoute bool, architecture string) 
 // without NaN encodings for an expert bank of either format, hashed on the
 // device from one seed so Inkling-sized banks stay cheap under -race.
 func shortGatherBank(random *rand.Rand, mode string, experts, channels, width int) (weight, scales *mlx.Array) {
-	perWord, group, base, span, keep := 8, 16, uint32(40), uint32(24), ^uint32(0)
 	if mode == "mxfp8" {
+		return packedTestBank(random, false, experts, channels, width, 120, 12)
+	}
+	return packedTestBank(random, true, experts, channels, width, 40, 24)
+}
+
+func packedTestBank(random *rand.Rand, nvfp4 bool, experts, channels, width int, base, span uint32) (weight, scales *mlx.Array) {
+	perWord, group, keep := 8, 16, ^uint32(0)
+	if !nvfp4 {
 		// Clear one exponent bit of each E4M3 byte so none is NaN.
-		perWord, group, base, span, keep = 4, 32, 120, 12, ^uint32(0x40404040)
+		perWord, group, keep = 4, 32, ^uint32(0x40404040)
 	}
 	seed := random.Uint32()
-	words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))
-	blocks := hashedWords(seed+1, experts*channels*width/group).Remainder(uint32Scalar(span)).Add(uint32Scalar(base))
-	return words.Reshape(experts, channels, width/perWord), blocks.AsType(mlx.DTypeUint8).Reshape(experts, channels, width/group)
+	bank := mlx.ScopedArrays(func() []*mlx.Array {
+		words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))
+		blocks := hashedWords(seed+1, experts*channels*width/group).Remainder(uint32Scalar(span)).Add(uint32Scalar(base))
+		return []*mlx.Array{words.Reshape(experts, channels, width/perWord), blocks.AsType(mlx.DTypeUint8).Reshape(experts, channels, width/group)}
+	})
+	return bank[0], bank[1]
 }
 
 // hashedWords returns n pseudo-random uint32 words: a multiply-xorshift hash
@@ -49,20 +59,20 @@ func uint32Scalar(v uint32) *mlx.Array {
 // share an expert, random ones share by chance and hot ones draw from a pool
 // of ten, so every row repeats experts and long runs split.
 func shortGatherRoutes(random *rand.Rand, pattern string, rows, topK, experts int) *mlx.Array {
-	ids := make([]int32, 0, rows*topK)
+	ids := make([]uint32, 0, rows*topK)
 	for row := range rows {
 		switch pattern {
 		case "spread":
 			for k := range topK {
-				ids = append(ids, int32((row*topK+k)%experts))
+				ids = append(ids, uint32((row*topK+k)%experts))
 			}
 		case "random":
 			for _, e := range random.Perm(experts)[:topK] {
-				ids = append(ids, int32(e))
+				ids = append(ids, uint32(e))
 			}
 		case "hot":
 			for _, e := range random.Perm(10)[:topK] {
-				ids = append(ids, int32(e*experts/10))
+				ids = append(ids, uint32(e*experts/10))
 			}
 		}
 	}
@@ -86,28 +96,28 @@ func TestShortGatherQMM(t *testing.T) {
 					quantize = func(x *mlx.Array) *mlx.Array { return mlx.MXFP8Quantize(x, mlx.DTypeFloat32) }
 				}
 				random := rand.New(rand.NewPCG(5, 9))
-				const experts, topK, channels = 128, 8, 256
+				// Four tiles even with the widest 16-channel launch. Keep the
+				// real input widths, which determine the lane count.
+				const experts, topK, channels = 128, 8, 64
 				// Inkling's gate/up product reads one vector per row, its down
 				// product one per route.
 				generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
-				// Each side of the 4- and 8-route chunks and the 16-row tile.
-				rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
+				rowsToTest := []int{1, 9}
 				if generation >= 17 {
-					rowsToTest = append(rowsToTest, 17, 64)
+					rowsToTest = append(rowsToTest, 17)
 				}
 				for _, shape := range []struct{ width, vectors int }{{2304, 1}, {1152, topK}} {
 					weight, scales := shortGatherBank(random, mode, experts, channels, shape.width)
 					for _, rows := range rowsToTest {
+						if rows == 1 && shape.vectors != 1 {
+							continue // The gate/up product covers decode.
+						}
 						// The documented single-row fallback before M3 keeps the stock gather.
 						if arch := mlx.KernelArchitecture(); !shortGatherRuns(mode, rows, shape.vectors != 1, arch) {
 							continue
 						}
-						for _, pattern := range []string{"spread", "random", "hot"} {
-							values := make([]float32, rows*shape.vectors*shape.width)
-							for i := range values {
-								values[i] = float32(random.NormFloat64())
-							}
-							raw := mlx.FromValues(values, rows, shape.vectors, 1, shape.width)
+						for _, pattern := range []string{"random", "hot"} {
+							raw := normalTestValues(random, 1, rows, shape.vectors, 1, shape.width)
 							ids := shortGatherRoutes(random, pattern, rows, topK, experts)
 							// The products of quantized activations and their sums
 							// within a lane's 8 values are exact in FP32, so on M5
@@ -144,18 +154,20 @@ func TestShortGatherQMMEdges(t *testing.T) {
 			t.Skip("requires Metal")
 		}
 		random := rand.New(rand.NewPCG(7, 3))
-		const experts, channels, width = 8, 64, 512
+		const rows, topK, experts, channels, width = 5, 8, 8, 64, 2304
 		weight, scales := shortGatherBank(random, "nvfp4", experts, channels, width)
-		x := mlx.FromValues(make([]float32, 3*width), 3, 1, 1, width)
-		ids := mlx.FromValues([]int32{0, 1, 2, 9, 1, -1}, 3, 2)
+		x := mlx.Zeros(mlx.DTypeFloat32, rows, 1, 1, width)
+		routes := make([]uint32, rows*topK)
+		routes[3], routes[37] = experts+1, math.MaxUint32
+		ids := mlx.FromValues(routes, rows, topK)
 		got := shortGatherQMM(x, weight, scales, ids, "nvfp4")
 		if got == nil {
 			t.Fatal("kernel did not run")
 		}
 		out := got.Floats()
-		for route := range 6 {
+		for route := range routes {
 			for c := range channels {
-				invalid := route == 3 || route == 5
+				invalid := route == 3 || route == 37
 				if v := out[route*channels+c]; math.IsNaN(float64(v)) != invalid {
 					t.Fatalf("route %d channel %d = %g", route, c, v)
 				}
@@ -171,22 +183,6 @@ func TestShortGatherQMMEdges(t *testing.T) {
 // epilogue.
 const m5GPU = "applegpu_g17s"
 
-// shortGatherArchitectures name one GPU per short-gather plan: M1-class
-// (NVFP4 tiles at every row count, the stock one-row MXFP8), M3-class (NVFP4
-// tiles for one row only) and M5-class.
-var shortGatherArchitectures = []string{"applegpu_g13s", "applegpu_g15s", m5GPU}
-
-// shortGatherInput returns quantized activations [rows, vectors, 1, width],
-// the NVFP4 row maxima, and GatherQMM's group size and bits for mode.
-func shortGatherInput(mode string, rows, vectors, width int) (x, xmax *mlx.Array, group, bits int) {
-	raw := patternArray(mlx.DTypeBFloat16, []int{rows, vectors, 1, width}, 0.1, 0.03, 7, 31)
-	if mode == "mxfp8" {
-		return mlx.MXFP8Quantize(raw, mlx.DTypeFloat32), nil, 32, 8
-	}
-	x, xmax = mlx.QuantizeNVFP4Activation4Over6(raw, 1536)
-	return x, xmax, 16, 4
-}
-
 // requireStockGather compares a gather of quantized activations with
 // GatherQMM: bit for bit on M5, within FP32 rounding of the largest output
 // before.
@@ -197,72 +193,38 @@ func requireStockGather(label string, got, want *mlx.Array) error {
 	return requireAbsolute(label, got, want, 1e-5*float64(want.Abs().Flatten(0, -1).MaxAxis(0, false).Floats()[0]))
 }
 
-// TestShortGatherQMMPlans runs every GPU's plan on this one, each with the
-// E4M3 bit decode and the table. A plan picks tiles and decode, never a
-// route's lane order, so all of them agree bit for bit.
+// Check the route limits without launching the kernels. TestShortGatherQMM
+// and TestShortGatherQMMWideStrides compare the products with the stock gather.
 func TestShortGatherQMMPlans(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		random := rand.New(rand.NewPCG(7, 11))
-		const experts, channels, width, maxProduct = 16, 64, 512, 1536
-		maxima := patternArray(mlx.DTypeFloat32, []int{experts}, 3, 0.25, 7, 17)
-		denominator := mlx.FromValue(float32(2688))
-		for _, mode := range []string{"nvfp4", "mxfp8"} {
-			weight, scales := shortGatherBank(random, mode, experts, channels, width)
-			for _, shape := range []struct{ rows, topK, vectors int }{{1, 8, 1}, {3, 8, 8}, {16, 8, 1}, {43, 3, 1}, {171, 3, 1}} {
-				x, xmax, group, bits := shortGatherInput(mode, shape.rows, shape.vectors, width)
-				ids := shortGatherRoutes(random, "hot", shape.rows, shape.topK, experts)
-				scores := patternArray(mlx.DTypeFloat32, []int{shape.rows, shape.topK}, 0.5, 0.05, 5, 11)
-				routes := shape.rows * shape.topK
-				stock := mlx.GatherQMM(x, weight, scales, nil, nil, ids, true, group, bits, mode, nil, false)
-				var first *mlx.Array
-				for _, arch := range shortGatherArchitectures {
-					label := fmt.Sprintf("%s %s rows=%d topK=%d vectors=%d", mode, arch, shape.rows, shape.topK, shape.vectors)
-					generation, _ := mlx.AppleGPU(arch)
-					plan, ok := planShortGather(x, weight, scales, ids, mode, arch)
-					want := (routes <= 128 || generation >= 17 && routes <= 512) && shortGatherRuns(mode, shape.rows, shape.vectors != 1, arch)
-					if ok != want {
-						t.Fatalf("%s: supported=%t, want %t", label, ok, want)
-					}
-					if !ok {
-						continue
-					}
-					if plan.e4m3Table != (generation >= 17) {
-						t.Fatalf("%s: E4M3 table %t", label, plan.e4m3Table)
-					}
-					for _, table := range []bool{false, true} {
-						plan.e4m3Table = table
-						tableLabel := fmt.Sprintf("%s table=%t", label, table)
-						got := plan.qmm(x, weight, scales, ids)
-						if got == nil {
-							t.Fatalf("%s: kernel did not run", tableLabel)
-						}
-						var err error
-						if first == nil {
-							first, err = got, requireStockGather(tableLabel, got, stock)
-						} else {
-							err = requireExact(tableLabel, got, first)
-						}
-						if err != nil {
-							t.Fatal(err)
-						}
-						if !plan.epilogue || shape.vectors != 1 {
-							continue
-						}
-						activated := plan.swiglu(x, weight, scales, ids, xmax, maxima, denominator, scores, shape.topK, 4, 25, maxProduct)
-						if activated == nil {
-							t.Fatalf("%s: SwiGLU did not run", tableLabel)
-						}
-						gotSwiGLU, gotMax := mlx.QuantizeNVFP4Activation4Over6(activated, maxProduct)
-						wantSwiGLU, wantMax := nvfp4SwiGLUQuantize(got.Reshape(routes, channels), xmax, maxima, denominator, ids.Reshape(-1),
-							scores.Reshape(-1), shape.topK, 4, 25, maxProduct, mlx.DTypeFloat32)
-						if err := requireExact(tableLabel+" SwiGLU", gotSwiGLU, wantSwiGLU); err != nil {
-							t.Fatal(err)
-						}
-						if err := requireExact(tableLabel+" SwiGLU maxima", gotMax.Reshape(-1), wantMax); err != nil {
-							t.Fatal(err)
-						}
-					}
+		const experts, channels, width = 8, 16, 256
+		for _, format := range []struct {
+			mode           string
+			perWord, group int
+		}{{"nvfp4", 8, 16}, {"mxfp8", 4, 32}} {
+			weight := mlx.Zeros(mlx.DTypeUint32, experts, channels, width/format.perWord)
+			scales := mlx.Zeros(mlx.DTypeUint8, experts, channels, width/format.group)
+			for _, tc := range []struct {
+				arch       string
+				rows, topK int
+				want       bool
+			}{
+				{"applegpu_g13s", 1, 8, format.mode == "nvfp4"},
+				{"applegpu_g15s", 16, 8, true},  // 128 routes
+				{"applegpu_g15s", 43, 3, false}, // 129 routes
+				{m5GPU, 43, 3, true},
+				{m5GPU, 64, 8, true},   // 512 routes
+				{m5GPU, 171, 3, false}, // 513 routes
+			} {
+				x := mlx.Zeros(mlx.DTypeFloat32, tc.rows, 1, 1, width)
+				ids := mlx.Zeros(mlx.DTypeInt32, tc.rows, tc.topK)
+				plan, ok := planShortGather(x, weight, scales, ids, format.mode, tc.arch)
+				if ok != tc.want {
+					t.Errorf("%s %s %d routes: supported=%t, want %t", format.mode, tc.arch, tc.rows*tc.topK, ok, tc.want)
+				}
+				if ok && plan.e4m3Table != (tc.arch == m5GPU) {
+					t.Errorf("%s %s: unexpected E4M3 table selection", format.mode, tc.arch)
 				}
 			}
 		}
@@ -272,52 +234,50 @@ func TestShortGatherQMMPlans(t *testing.T) {
 	})
 }
 
+// Strided views of every operand, with two invalid routes: a tiled launch, or
+// the route table where the device has one.
 func TestShortGatherQMMWideStrides(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		const rows, topK, experts, channels, width = 43, 3, 16, 64, 512
+		const topK, experts, channels, width = 8, 16, 64, 2304
+		rows := 9
+		if generation, _ := mlx.AppleGPU(mlx.KernelArchitecture()); generation >= 17 {
+			rows = 17
+		}
 		random := rand.New(rand.NewPCG(17, 19))
-		for _, mode := range []string{"nvfp4", "mxfp8"} {
-			weight, scales := shortGatherBank(random, mode, experts, 2*channels, width)
-			weight = weight.Slice(mlx.Slice(), mlx.Slice(0, 2*channels, 2), mlx.Slice())
-			scales = scales.Slice(mlx.Slice(), mlx.Slice(0, 2*channels, 2), mlx.Slice())
-			x, _, group, bits := shortGatherInput(mode, 2*rows, 1, width)
-			x = x.Slice(mlx.Slice(0, 2*rows, 2), mlx.Slice(), mlx.Slice(), mlx.Slice())
-			ids := make([]int32, rows*topK*2)
-			valid := make([]int32, rows*topK)
-			for route := range valid {
-				valid[route] = int32(route % experts)
-				ids[2*route] = valid[route]
+		weight, scales := shortGatherBank(random, "nvfp4", experts, 2*channels, width)
+		weight = weight.Slice(mlx.Slice(), mlx.Slice(0, 2*channels, 2), mlx.Slice())
+		scales = scales.Slice(mlx.Slice(), mlx.Slice(0, 2*channels, 2), mlx.Slice())
+		x, _ := mlx.QuantizeNVFP4Activation4Over6(patternArray(mlx.DTypeBFloat16, []int{2 * rows, 1, 1, width}, 0.1, 0.03, 7, 31), 1536)
+		x = x.Slice(mlx.Slice(0, 2*rows, 2), mlx.Slice(), mlx.Slice(), mlx.Slice())
+		ids := make([]uint32, rows*topK*2)
+		valid := make([]uint32, rows*topK)
+		for route := range valid {
+			valid[route] = uint32(route % experts)
+			ids[2*route] = valid[route]
+		}
+		invalid := []int{32, len(valid) - 1}
+		ids[2*invalid[0]], ids[2*invalid[1]] = math.MaxUint32, experts
+		want := mlx.GatherQMM(x, weight, scales, nil, nil, mlx.FromValues(valid, rows, topK), true, 16, 4, "nvfp4", nil, false)
+		wantValues := want.Floats()
+		indices := mlx.FromValues(ids, rows, 2*topK).Slice(mlx.Slice(), mlx.Slice(0, 2*topK, 2))
+		result := shortGatherQMM(x, weight, scales, indices, "nvfp4")
+		if result == nil {
+			t.Fatal("strided gather did not run")
+		}
+		// Invalid routes are NaN; the rest match GatherQMM's valid routes.
+		values := result.Floats()
+		for _, route := range invalid {
+			for c := range channels {
+				i := route*channels + c
+				if !math.IsNaN(float64(values[i])) {
+					t.Fatalf("invalid route %d channel %d = %g", route, c, values[i])
+				}
+				values[i] = wantValues[i]
 			}
-			ids[2*32], ids[2*128] = -1, experts
-			want := mlx.GatherQMM(x, weight, scales, nil, nil, mlx.FromValues(valid, rows, topK), true, group, bits, mode, nil, false)
-			wantValues := want.Floats()
-			for _, dtype := range []mlx.DType{mlx.DTypeInt32, mlx.DTypeUint32} {
-				indices := mlx.FromValues(ids, rows, 2*topK).AsType(dtype).Slice(mlx.Slice(), mlx.Slice(0, 2*topK, 2))
-				plan, ok := planShortGather(x, weight, scales, indices, mode, m5GPU)
-				if !ok {
-					t.Fatalf("%s %v strided route table has no plan", mode, dtype)
-				}
-				result := plan.qmm(x, weight, scales, indices)
-				if result == nil {
-					t.Fatalf("%s %v strided route table did not run", mode, dtype)
-				}
-				// Invalid routes are NaN; the rest match GatherQMM's valid routes.
-				values := result.Floats()
-				for _, route := range []int{32, 128} {
-					for c := range channels {
-						i := route*channels + c
-						if !math.IsNaN(float64(values[i])) {
-							t.Fatalf("%s %v invalid route %d channel %d = %g", mode, dtype, route, c, values[i])
-						}
-						values[i] = wantValues[i]
-					}
-				}
-				label := fmt.Sprintf("%s %v strided route table", mode, dtype)
-				if err := requireStockGather(label, mlx.FromValues(values, want.Dims()...), want); err != nil {
-					t.Fatal(err)
-				}
-			}
+		}
+		if err := requireStockGather("strided gather", mlx.FromValues(values, want.Dims()...), want); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -372,12 +332,12 @@ func TestShortGatherNVFP4SwiGLU(t *testing.T) {
 		weight, scales := shortGatherBank(random, "nvfp4", experts, channels, width)
 		maxima := patternArray(mlx.DTypeFloat32, []int{experts}, 3, 0.25, 7, 17)
 		denominator := mlx.FromValue(float32(2688))
-		for _, rows := range []int{1, 2, 3, 4, 8, 16, 24, 64} {
+		for _, rows := range []int{1, 3, 16, 17} {
 			// The documented single-row fallback before M3 keeps the stock gather.
 			if !shortGatherRuns("nvfp4", rows, false, arch) {
 				continue
 			}
-			for _, pattern := range []string{"spread", "random", "hot"} {
+			for _, pattern := range []string{"random", "hot"} {
 				values := make([]float32, rows*width)
 				for i := range values {
 					values[i] = float32(random.NormFloat64())

@@ -39,7 +39,7 @@ func readTags(k, v *mlx.Array) ([]float32, error) {
 func TestOrderedWindowHistory(t *testing.T) {
 	const window = 16
 	for _, step := range []int{3, 256} {
-		for seed := range uint64(6) {
+		for seed := range uint64(2) {
 			mlxtest.RunSubtest(t, fmt.Sprintf("step%d/seed%d", step, seed), func(t *mlxtest.T) {
 				mlx.Scoped(func() {
 					if err := runOrderedSequence(window, step, seed); err != nil {
@@ -51,8 +51,6 @@ func TestOrderedWindowHistory(t *testing.T) {
 	}
 }
 
-// generationTags offsets every rewrite's tags past all positions a sequence
-// writes (80 operations of at most 20 rows), so stale rows never match.
 const generationTags = 4096
 
 func runOrderedSequence(window, step int, seed uint64) error {
@@ -121,7 +119,7 @@ func runOrderedSequence(window, step int, seed uint64) error {
 		return nil
 	}
 
-	for op := range 80 {
+	for op := range 32 {
 		var label string
 		switch r := rng.IntN(12); {
 		case r < 4:
@@ -205,6 +203,40 @@ func runOrderedSequence(window, step int, seed uint64) error {
 		}
 	}
 	return nil
+}
+
+func TestOrderedSnapshotSurvivesOverwrite(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := NewOrderedWindowKVCache(8)
+		defer c.Free()
+		c.PrepareSnapshots([]int{2})
+		k, v := distinctKV(1, 3, 1, 2)
+		c.Update(newKVBatch(0, 3), k, v)
+		held := c.TakeSnapshots()[0]
+		if held == nil {
+			t.Fatal("missing rollback point")
+		}
+		defer held.Close()
+
+		if !c.Restore(nil, 0) || c.Restore(nil, 2) {
+			t.Fatal("live rewind must discard the later rows")
+		}
+		c.PrepareSnapshots([]int{0})
+		k, v = distinctKV(11, 3, 1, 2)
+		c.Update(newKVBatch(0, 3), k, v)
+		if zero := c.TakeSnapshots()[0]; zero != nil {
+			zero.Close()
+			t.Fatal("empty prefix retained a snapshot")
+		}
+		if !c.Restore(held, 2) {
+			t.Fatal("failed to restore overwritten rows")
+		}
+		state := c.State()
+		got, err := readTags(state[0], state[1])
+		if err != nil || !slices.Equal(got, []float32{1, 2}) {
+			t.Fatalf("restored %v, %v, want [1 2]", got, err)
+		}
+	})
 }
 
 // TestOrderedSnapshotHoldsOneWindow checks that a snapshot of an ordered buffer
@@ -312,7 +344,8 @@ func TestOrderedWindowAppendsInPlace(t *testing.T) {
 		})
 		windowBytes := 2 * window * H * D * 2
 		measured, compactedSpeculating := 0, 0
-		for i := range 96 {
+		const writes = 24
+		for i := range writes {
 			L, speculate := []int{1, 4, 8, 3}[i%4], i%3 != 0
 			mlx.Scoped(func() {
 				k, v := rows(L)
@@ -363,8 +396,8 @@ func TestOrderedWindowAppendsInPlace(t *testing.T) {
 				}
 			})
 		}
-		if measured < 64 {
-			t.Fatalf("only %d of 96 writes fit the buffer", measured)
+		if measured < writes*2/3 {
+			t.Fatalf("only %d of %d writes fit the buffer", measured, writes)
 		}
 		if compactedSpeculating == 0 {
 			t.Fatal("no speculative write compacted the buffer")

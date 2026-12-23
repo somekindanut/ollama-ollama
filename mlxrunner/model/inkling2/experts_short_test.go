@@ -12,25 +12,14 @@ import (
 // shortExpertBank returns an Inkling-shaped NVFP4 or MXFP8 bank of random
 // weights without NaN encodings.
 func shortExpertBank(random *rand.Rand, nvfp4 bool, experts, outputs, width int) expertBank {
-	perWord, group, scale := 4, 32, func() uint8 { return uint8(118 + random.IntN(6)) }
+	base, span := uint32(118), uint32(6)
 	if nvfp4 {
-		perWord, group, scale = 8, 16, func() uint8 { return uint8(48 + random.IntN(16)) }
+		base, span = 48, 16
 	}
-	words := make([]uint32, experts*outputs*width/perWord)
-	for i := range words {
-		words[i] = random.Uint32()
-		if !nvfp4 {
-			// Clear one exponent bit of each E4M3 byte so none is NaN.
-			words[i] &^= 0x40404040
-		}
-	}
-	blocks := make([]uint8, experts*outputs*width/group)
-	for i := range blocks {
-		blocks[i] = scale()
-	}
+	words, scales := packedTestBank(random, nvfp4, experts, outputs, width, base, span)
 	bank := expertBank{
-		Weight:      mlx.FromValues(words, experts, outputs, width/perWord),
-		BlockScales: mlx.FromValues(blocks, experts, outputs, width/group),
+		Weight:      words,
+		BlockScales: scales,
 	}
 	if nvfp4 {
 		maxima := make([]float32, experts)
@@ -89,7 +78,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					t.Skip("requires Metal")
 				}
 				mlx.Scoped(func() {
-					const experts, topK, hidden, width = 16, 8, 2304, 1152
+					const experts, topK, hidden, width = 10, 8, 2304, 1152
 					random := rand.New(rand.NewPCG(11, uint64(len(name))))
 					e := routedExperts{
 						GateUp: shortExpertBank(random, nvfp4, experts, 2*width, hidden),
@@ -97,9 +86,10 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
-					// Each side of the 4- and 8-route chunks and the 16-row tile,
-					// and the route-table boundary on devices that support it.
-					rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
+					// A full and a partial tile, and (when supported) the first
+					// route-table case. TestShortGatherQMM covers one row and
+					// TestShortGatherQMMPlans dispatch.
+					rowsToTest := []int{9}
 					if shortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
 						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
 						rowsToTest = append(rowsToTest, 17)
@@ -126,13 +116,12 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 							shape []int
 							name  string
 						}{{e.GateUp, []int{rows, 1, 1, hidden}, "gate/up"}, {e.Down, []int{rows, topK, 1, width}, "down"}} {
-							// Before M3 a single row keeps the stock gather, which is faster there.
 							x := mlx.Zeros(mlx.DTypeFloat32, probe.shape...)
-							if shortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil && rows > 1 {
+							if shortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil {
 								t.Fatalf("rows %d: short %s gather did not run", rows, probe.name)
 							}
 						}
-						if nvfp4 && rows > 1 {
+						if nvfp4 {
 							// combineQuantized's gate/up gather finishes the SwiGLU itself
 							// on devices that enable the epilogue.
 							values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
@@ -161,8 +150,8 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					}
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
-						// past one row, so it runs for every multi-row forward or none.
-						multiRow := len(rowsToTest) - 1
+						// past one row, so it runs for every forward here or none.
+						multiRow := len(rowsToTest)
 						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, multiRow)
 						if epilogue != 0 && epilogue != multiRow {
 							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, multiRow)

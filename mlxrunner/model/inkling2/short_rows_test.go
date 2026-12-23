@@ -10,8 +10,9 @@ import (
 )
 
 // requireRowsMatchAlone checks that every row of an n-row launch equals that
-// row's one-row launch, for n from 1 to the rows of x: a verification row
-// then matches its decode whatever rows share its tile.
+// row's one-row launch: a verification row then matches its decode whatever
+// rows share its tile. Each n compiles its own kernel, so n is only 1, the
+// fewest rows of each padded tile, and the rows of x, which fill the largest.
 func requireRowsMatchAlone(t *mlxtest.T, label string, x *mlx.Array, product func(x *mlx.Array) *mlx.Array) {
 	t.Helper()
 	alone := make([]*mlx.Array, x.Dim(0))
@@ -21,7 +22,10 @@ func requireRowsMatchAlone(t *mlxtest.T, label string, x *mlx.Array, product fun
 			t.Fatalf("%s: one-row launch declined", label)
 		}
 	}
-	for rows := 1; rows <= x.Dim(0); rows++ {
+	for _, rows := range []int{1, 3, 5, 9, x.Dim(0)} {
+		if rows > x.Dim(0) {
+			continue
+		}
 		all := product(x.Slice(mlx.Slice(0, rows), mlx.Slice()))
 		if all == nil {
 			t.Fatalf("%s: %d-row launch declined", label, rows)

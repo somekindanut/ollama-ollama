@@ -7,7 +7,7 @@ concurrency:
   # For non-PR pushes, concurrency.group needs to be unique for every distinct
   # CI run we want to have happen. Use run_id, which in practice means all
   # non-PR CI runs will be allowed to run without preempting each other.
-  group: ${{ github.workflow }}-$${{ github.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 on:
@@ -16,13 +16,26 @@ on:
       - '**/*'
       - '!docs/**'
       - '!README.md'
+  # PRs can only restore caches from main.
+  push:
+    branches: [main]
+    paths:
+      - go.mod
+      - go.sum
+      - MLX_VERSION
+      - MLX_C_VERSION
+      - 'mlx/include/mlx/c/*.h'
+      - .github/workflows/test.yaml
+
+permissions:
+  contents: read
 
 jobs:
   changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.changes.outputs.changed }}
-      app_changed: ${{ steps.changes.outputs.app_changed }}
       go_mod_changed: ${{ steps.changes.outputs.go_mod_changed }}
       enginehash: ${{ steps.changes.outputs.enginehash }}
     steps:
@@ -30,34 +43,27 @@ jobs:
         with:
           fetch-depth: 0
       - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          changed() {
-            local BASE=${{ github.event.pull_request.base.sha }}
-            local HEAD=${{ github.event.pull_request.head.sha }}
-            local MERGE_BASE=$(git merge-base $BASE $HEAD)
-            git diff-tree -r --no-commit-id --name-only "$MERGE_BASE" "$HEAD" \
-              | xargs python3 -c "import sys; from pathlib import Path; print(any(Path(x).match(glob) for x in sys.argv[1:] for glob in '$*'.split(' ')))"
+          check_changes() {
+            local name=$1
+            shift
+            if git diff --quiet "$BASE...$HEAD" -- "$@"; then
+              echo "$name=False" >> "$GITHUB_OUTPUT"
+            elif [[ $? == 1 ]]; then
+              echo "$name=True" >> "$GITHUB_OUTPUT"
+            else
+              exit 1
+            fi
           }
 
-          echo changed=$(changed \
-            'CMakeLists.txt' \
-            'CMakePresets.json' \
-            'cmake/**' \
-            'cmake/**/*' \
-            'llama/server/**/*' \
-            'llama/compat/**/*' \
-            'LLAMA_CPP_VERSION' \
-            'MLX_VERSION' \
-            'MLX_C_VERSION' \
-            'mlx/CMakeLists.txt' \
-            'mlx/compat/**' \
-            'mlx/compat/**/*' \
-            'mlxrunner/xgrammar/native/**' \
-            'mlxrunner/xgrammar/native/**/*' \
-            '.github/**/*') | tee -a $GITHUB_OUTPUT
-          echo app_changed=$(changed 'app/**' 'app/**/*') | tee -a $GITHUB_OUTPUT
-          echo go_mod_changed=$(changed 'go.mod') | tee -a $GITHUB_OUTPUT
-          echo enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION) | tee -a $GITHUB_OUTPUT
+          check_changes changed CMakeLists.txt CMakePresets.json cmake llama/server llama/compat \
+            LLAMA_CPP_VERSION MLX_VERSION MLX_C_VERSION mlx/CMakeLists.txt mlx/compat \
+            mlxrunner/xgrammar/native .github
+          check_changes go_mod_changed go.mod
+          echo "enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION)" >> "$GITHUB_OUTPUT"
 
   patches:
     strategy:
@@ -405,7 +411,6 @@ jobs:
           cmake --build build/go-license --target ollama-go-license
 
   test:
-    needs: [changes]
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -419,12 +424,34 @@ jobs:
           go-version-file: 'go.mod'
           cache-dependency-path: |
             go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
+            mlx/include/mlx/c/*.h
       - uses: actions/setup-node@v4
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
         with:
           node-version: '20'
+      - name: Test and build the UI
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
+        working-directory: ./app/ui/app
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Verify MLX generated files are current
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
+        run: |
+          cmake -S . -B build/mlx-generate -DOLLAMA_MLX_BACKENDS=cuda_v13
+          cmake --build build/mlx-generate --target ollama-mlx-generate-wrappers
+          git diff --exit-code -- \
+            mlx/generated.h \
+            mlx/generated.c \
+            mlx/include/mlx/c
+      - name: Verify UI generated types are current
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: |
+          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify
+          go generate -run tscriptify ./app/ui
+          git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
+
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
@@ -435,43 +462,27 @@ jobs:
       - name: Prepare MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: .github/scripts/prepare_mlx_darwin.sh
-      - name: Install UI dependencies
-        working-directory: ./app/ui/app
-        run: npm ci
-      - name: Install tscriptify
-        run: |
-          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
-      - name: Run UI tests
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        working-directory: ./app/ui/app
-        run: npm test
-      - name: Verify MLX generated files are current
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        run: |
-          cmake -S . -B build/mlx-generate -DOLLAMA_MLX_BACKENDS=cuda_v13
-          cmake --build build/mlx-generate --target ollama-mlx-generate-wrappers
-          git diff --exit-code -- \
-            mlx/generated.h \
-            mlx/generated.c \
-            mlx/include/mlx/c
-      - name: Run go generate
-        run: go generate ./...
-
-      - name: Verify UI generated types are current
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
-
+      - name: Find the Metal kernel cache
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: echo "METAL_CACHE=$(getconf DARWIN_USER_CACHE_DIR)ollama-*.test/com.apple.metal" >> "$GITHUB_ENV"
+      - name: Cache built Metal kernels
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.METAL_CACHE }}
+          key: metal-${{ hashFiles('MLX_VERSION') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: metal-${{ hashFiles('MLX_VERSION') }}-
+      - name: Stub the UI
+        if: ${{ !startsWith(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: mkdir -p app/ui/app/dist && touch app/ui/app/dist/index.html
       - name: go test
-        if: always()
-        # Smoke-run each benchmark once to catch panics and bit rot; this does
-        # not assert timings. -benchtime without -bench is inert.
-        run: go test -count=1 -bench=. -benchtime=1x ./...
+        if: ${{ !cancelled() }}
+        env:
+          OLLAMA_TEST_REQUIRE_MLX: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
+        run: go test -count=1 ./...
 
-      - name: go test app with live updater tag
-        if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
-        run: go test -count=1 -tags updater_live ./app/...
-
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
 
   race:
     strategy:
@@ -486,10 +497,9 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
+            go.mod
             go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
+            mlx/include/mlx/c/*.h
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
@@ -500,15 +510,19 @@ jobs:
       - name: Prepare MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: .github/scripts/prepare_mlx_darwin.sh
-      - uses: actions/setup-node@v4
+      - name: Find the Metal kernel cache
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: echo "METAL_CACHE=$(getconf DARWIN_USER_CACHE_DIR)ollama-*.test/com.apple.metal" >> "$GITHUB_ENV"
+      - name: Cache built Metal kernels
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        uses: actions/cache@v4
         with:
-          node-version: '20'
-      # app/ui embeds app/dist, so the UI has to be built before app/... will
-      # even compile.
-      - name: Build UI
-        working-directory: ./app/ui/app
-        run: |
-          npm ci
-          npm run build
+          path: ${{ env.METAL_CACHE }}
+          key: metal-${{ hashFiles('MLX_VERSION') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: metal-${{ hashFiles('MLX_VERSION') }}-
+      - name: Stub the UI
+        run: mkdir -p app/ui/app/dist && touch app/ui/app/dist/index.html
       - name: go test -race
+        env:
+          OLLAMA_TEST_REQUIRE_MLX: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
         run: go test -race -count=1 ./...

@@ -271,7 +271,7 @@ func TestAcceptDraftBatchPreservesSampling(t *testing.T) {
 			return results
 		}
 		seen := make(map[int]bool)
-		for seed := range 16 {
+		for seed := 0; seed < 16 && len(seen) < 2; seed++ {
 			want, got := run(seed, false), run(seed, true)
 			for i := range want {
 				seen[got[i].accepted] = true

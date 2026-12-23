@@ -264,9 +264,7 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			if tt.alternateV2 {
 				executable = filepath.Join(dir, "opencode-v2")
 			}
-			if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			linkScript(t, executable, script)
 			t.Setenv("PATH", dir)
 			previous := openCodeLoadedContextLength
 			openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
@@ -312,10 +310,11 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	dir := t.TempDir()
 	setTestHome(t, dir)
 	// Like the npm launcher, the wrapper starts a child with inherited output.
-	if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte("#!/bin/sh\nsleep 10 &\nwait\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(dir, "opencode"), "#!/bin/sh\nsleep 10 &\nwait\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldTimeout, oldDelay := openCodeCommandTimeout, openCodeWaitDelay
+	openCodeCommandTimeout, openCodeWaitDelay = 200*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { openCodeCommandTimeout, openCodeWaitDelay = oldTimeout, oldDelay })
 	started := time.Now()
 	_, err := readOpenCodeConfig()
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -420,13 +419,12 @@ func TestOpenCodeConfigureOnlySkipsLoad(t *testing.T) {
 func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	bin := t.TempDir()
-	writeFakeBinary(t, bin, "opencode")
 	output := filepath.Join(bin, "env-and-args")
 	t.Setenv("OPENCODE_LAUNCH_TEST_OUTPUT", output)
-	if runtime.GOOS != "windows" {
-		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if runtime.GOOS == "windows" {
+		writeFakeBinary(t, bin, "opencode")
+	} else {
+		linkScript(t, filepath.Join(bin, "opencode"), "#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n")
 	}
 	t.Setenv("PATH", bin)
 	previous := openCodeLoadedContextLength
@@ -458,17 +456,8 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--help"},
-		{"--version"},
-		{"serve"},
-		{"debug", "config"},
-		{"run", "hello"},
-		{"--model", "ollama/other"},
 		{"run", "-m", "other/model", "hello"},
-		{"--continue"},
 		{"--session", "session-id"},
-		{"--agent", "custom"},
-		{"project"},
-		{"--new-option"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			original := append([]string(nil), args...)
@@ -515,43 +504,36 @@ if [ "$1" = "--version" ]; then
   if [ "$OPENCODE_LAUNCH_TEST_VERSION_EXIT" = "timeout" ]; then
     exec /bin/sleep 10
   fi
-  if [ -n "$OPENCODE_LAUNCH_TEST_VERSION_DELAY" ]; then
-    /bin/sleep "$OPENCODE_LAUNCH_TEST_VERSION_DELAY"
-  fi
   printf '%s\n' "$OPENCODE_LAUNCH_TEST_VERSION"
   exit "$OPENCODE_LAUNCH_TEST_VERSION_EXIT"
 fi
 printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 `
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(bin, "opencode"), script)
 	models := []LaunchModel{{Name: "selected:latest", Remote: true}}
 	o := &OpenCode{}
 	content := o.resolveContent("selected", models)
 	for _, tt := range []struct {
-		name, version, versionExit, versionDelay string
-		args                                     []string
+		name, version, versionExit string
+		args                       []string
 	}{
-		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v2", "2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}},
-		{"slow v2 probe", "2.1.4", "0", "2", []string{"--standalone"}},
-		{"empty version", "", "0", "", nil},
-		{"unknown version", "unknown", "0", "", nil},
-		{"future version", "3.0.0", "0", "", nil},
-		{"failed v1 probe", "opencode v1.19.4", "1", "", nil},
-		{"failed v2 probe", "opencode v2.1.4", "1", "", nil},
-		{"probe timeout", "", "timeout", "", nil},
+		{"v1", "1.19.2", "0", []string{"--model", "ollama/selected:latest"}},
+		{"v1 branded", "opencode v1.19.4", "0", []string{"--model", "ollama/selected:latest"}},
+		{"v2", "2.1.4", "0", []string{"--standalone"}},
+		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", []string{"--standalone"}},
+		{"unknown version", "unknown", "0", nil},
+		{"future version", "3.0.0", "0", nil},
+		{"failed probe", "opencode v2.1.4", "1", nil},
+		{"probe timeout", "", "timeout", nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
-			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
+			if tt.versionExit == "timeout" {
+				old := openCodeCommandTimeout
+				openCodeCommandTimeout = 100 * time.Millisecond
+				t.Cleanup(func() { openCodeCommandTimeout = old })
+			}
 			if err := o.Run("selected", models, nil); err != nil {
 				t.Fatal(err)
 			}

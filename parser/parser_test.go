@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -988,6 +989,9 @@ func TestCreateRequestDraftFileGlob(t *testing.T) {
 }
 
 func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports the pattern as an invalid file name")
+	}
 	const ref = "model-*.gguf"
 	modelfile, err := ParseFile(strings.NewReader("FROM " + ref + "\n"))
 	if err != nil {
